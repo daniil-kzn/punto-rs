@@ -1,0 +1,17 @@
+# Одно исключение или правило на строку. Регистр не учитывается.
+# keep github
+# switch ghbdtn
+# Для команд и новых префиксов используйте prefix.
+# prefix kubectl
+keep rust
+keep cargo
+keep git
+keep github
+keep linux
+keep ubuntu
+keep sql
+keep golang
+keep docker
+keep python
+keep api
+keep ibus

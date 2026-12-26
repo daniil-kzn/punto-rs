@@ -1,0 +1,170 @@
+// The engine and the monitor dispatch on the IBus main context. Only the
+// layout and two booleans are exported. There is no input or file API.
+use super::{Content, Field, Output};
+use gio::{glib, prelude::*};
+use punto_rs::{
+    Detector, Layout, Learning, Preferences,
+    settings::{BUS, OBJECT, config_path},
+};
+use std::cell::{OnceCell, RefCell};
+
+thread_local! {static SESSION:OnceCell<RefCell<Runtime>>=const{OnceCell::new()};}
+
+struct Runtime {
+    detector: Detector,
+    active: bool,
+    paused: bool,
+    layout: Layout,
+    status: gio::SimpleAction,
+    _monitor: Option<gio::FileMonitor>,
+    connection: Option<gio::DBusConnection>,
+    learning: Learning,
+}
+
+impl Runtime {
+    fn publish(&self) {
+        let lang = if self.layout == Layout::En {
+            "EN"
+        } else {
+            "RU"
+        };
+        let state = (self.active, self.paused, lang).to_variant();
+        if self.status.state().as_ref() != Some(&state) {
+            self.status.set_state(&state);
+        }
+    }
+}
+
+fn update(f: impl FnOnce(&mut Runtime)) {
+    SESSION.with(|s| {
+        if let Some(cell) = s.get()
+            && let Ok(mut r) = cell.try_borrow_mut()
+        {
+            f(&mut r);
+            r.publish();
+        }
+    })
+}
+
+pub fn start(detector: Detector) -> Result<(), String> {
+    let status =
+        gio::SimpleAction::new_stateful("status", None, &(false, false, "EN").to_variant());
+    status.set_enabled(false);
+    let actions = gio::SimpleActionGroup::new();
+    actions.add_action(&status);
+    let pause = gio::SimpleAction::new("pause", None);
+    pause.connect_activate(|_, _| update(|r| r.paused = !r.paused));
+    actions.add_action(&pause);
+    let clear = gio::SimpleAction::new("clear-learning", None);
+    clear.connect_activate(|_, _| update(|r| r.learning = Learning::default()));
+    actions.add_action(&clear);
+    let connection = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok();
+    if let Some(bus) = &connection
+        && bus.export_action_group(OBJECT, &actions).is_ok()
+    {
+        gio::bus_own_name_on_connection(
+            bus,
+            BUS,
+            gio::BusNameOwnerFlags::NONE,
+            |_, _| {},
+            |_, _| {},
+        );
+    }
+    let monitor = config_path().and_then(|path| {
+        let monitor = gio::File::for_path(&path)
+            .monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+            .ok()?;
+        monitor.connect_changed(move |_, _, _, _| {
+            if let Ok(p) = Preferences::load(&path) {
+                update(|r| {
+                    if p.settings.enabled != r.detector.settings().enabled {
+                        r.paused = !p.settings.enabled;
+                    }
+                    if p.settings.learning != r.detector.settings().learning
+                        || p.settings.repetitions != r.detector.settings().repetitions
+                    {
+                        r.learning = Learning::default();
+                    }
+                    r.detector.update_preferences(p);
+                });
+            }
+        });
+        Some(monitor)
+    });
+    let runtime = Runtime {
+        active: false,
+        paused: !detector.settings().enabled,
+        layout: Layout::En,
+        detector,
+        status,
+        _monitor: monitor,
+        connection,
+        learning: Learning::default(),
+    };
+    runtime.publish();
+    SESSION.with(|s| {
+        s.set(RefCell::new(runtime))
+            .map_err(|_| "Already running".into())
+    })
+}
+
+pub fn active(layout: Option<Layout>) {
+    update(|r| {
+        r.active = layout.is_some();
+        if let Some(layout) = layout {
+            r.layout = layout;
+        }
+    })
+}
+
+pub fn key(field: &mut Field, content: Content, key: u32, state: u32) -> Output {
+    SESSION.with(|s| {
+        let Some(cell) = s.get() else {
+            return Output::Pass;
+        };
+        let Ok(mut r) = cell.try_borrow_mut() else {
+            return Output::Pass;
+        };
+        field.bypass = r.paused;
+        let r = &mut *r;
+        // Only a completed explicit correction in an ordinary field counts.
+        // Suggestions are sent once to the settings app, never in status or logs.
+        if key == 0x20
+            && state & !(2 | 16) == 0
+            && !r.paused
+            && field.focused
+            && content.purpose == 0
+            && content.allowed()
+            && let Some(bus) = &r.connection
+            && let Some((word, switch)) = r.learning.observe(&field.buffer, &r.detector)
+        {
+            let data = (word.as_str(), switch).to_variant();
+            let args = (
+                "suggest",
+                vec![data],
+                std::collections::HashMap::<String, glib::Variant>::new(),
+            )
+                .to_variant();
+            bus.call(
+                Some("io.github.puntors.Settings"),
+                "/io/github/puntors/Settings",
+                "org.gtk.Actions",
+                "Activate",
+                Some(&args),
+                None,
+                gio::DBusCallFlags::NO_AUTO_START,
+                1000,
+                gio::Cancellable::NONE,
+                |_| {},
+            );
+        }
+        let output = field.key(&r.detector, content, key, state);
+        let layout = field.buffer.layout();
+        if field.bypass != r.paused || layout != r.layout {
+            r.paused = field.bypass;
+            r.layout = layout;
+            r.publish();
+        }
+        output
+    })
+}

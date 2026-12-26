@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component>
+  <name>org.freedesktop.IBus.PuntoRs</name>
+  <description>Punto RS</description>
+  <exec>"@BINARY@" --ibus</exec>
+  <version>0.1.0</version>
+  <license>Unspecified</license>
+  <author></author>
+  <homepage></homepage>
+  <textdomain>punto-rs</textdomain>
+  <engines>
+    <engine>
+      <name>punto-rs</name>
+      <longname>Punto RS (EN / RU)</longname>
+      <description>Автоматическое переключение EN ↔ RU</description>
+      <language>en</language>
+      <layout>us</layout>
+      <symbol>PS</symbol>
+      <icon>ibus-keyboard</icon>
+      <rank>50</rank>
+    </engine>
+  </engines>
+</component>

@@ -1,0 +1,13 @@
+[Unit]
+Description=Select Punto RS before GNOME restores input sources
+After=graphical-session-pre.target
+Before=gnome-session-pre.target
+ConditionPathExists=%h/.config/autostart/io.github.puntors.Settings.desktop
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/punto-rs/punto-settings --prepare-login
+TimeoutStartSec=5
+
+[Install]
+WantedBy=gnome-session-pre.target

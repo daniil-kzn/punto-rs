@@ -1,0 +1,229 @@
+"""Run only under tests/ibus.sh with a private IBus daemon."""
+import os
+import time
+import gi
+
+gi.require_version("IBus", "1.0")
+from gi.repository import GLib, IBus, Gio
+from pathlib import Path
+
+if os.environ.get("IBUS_ADDRESS") != "unix:path=" + os.environ["HOME"] + "/ibus":
+    raise RuntimeError("Run via tests/ibus.sh")
+IBus.init()
+bus = IBus.Bus()
+assert bus.is_connected()
+ctx = bus.create_input_context("punto-rs-test")
+commits = []
+previews = []
+# Hold the GI wrappers until IBus finishes dispatching each floating IBusText.
+messages = []
+
+
+def committed(_, text):
+    messages.append(text)
+    commits.append(text.get_text())
+
+
+def previewed(_, text, pos, visible):
+    messages.append(text)
+    previews.append(text.get_text() if visible else "")
+
+
+ctx.connect("commit-text", committed)
+ctx.connect("update-preedit-text", previewed)
+ctx.set_capabilities(int(IBus.Capabilite.PREEDIT_TEXT | IBus.Capabilite.FOCUS))
+ctx.focus_in()
+
+def pump():
+    end = time.monotonic() + 0.05
+    loop = GLib.MainContext.default()
+    while time.monotonic() < end:
+        loop.iteration(False)
+        time.sleep(0.001)
+    messages.clear()
+
+def type_key(c):
+    handled = ctx.process_key_event(ord(c), 0, 0)
+    pump()
+    return handled
+
+for _ in range(50):
+    pump()
+    if bus.set_global_engine("punto-rs"):
+        break
+else:
+    raise RuntimeError("IBus engine not available")
+pump()
+assert ctx.get_engine().get_name() == "punto-rs"
+session = Gio.bus_get_sync(Gio.BusType.SESSION)
+indicator = Gio.DBusActionGroup.get(session, "io.github.puntors.Engine", "/io/github/puntors/Engine")
+indicator.list_actions()
+
+def expect_status(active, paused, language):
+    for _ in range(20):
+        pump()
+        state = indicator.get_action_state("status")
+        if state and state.unpack() == (active, paused, language):
+            return
+    raise AssertionError((active, paused, language, state))
+
+expect_status(True, False, "EN")
+ctx.set_content_type(0, 0)
+pump()
+for key in "ghbdtn":
+    assert type_key(key)
+assert previews[-1] == "привет", previews
+ctx.focus_out()
+pump()
+assert not commits, commits
+ctx.focus_in()
+pump()
+assert type_key("a")
+assert previews[-1] == "a"
+for purpose, hints in [(8,0),(9,0),(10,0),(0,1<<11),(0,1<<12),(0,1<<13),(5,1<<11),(5,1<<12),(5,1<<13),(6,0)]:
+    ctx.set_content_type(purpose, hints)
+    pump()
+    assert not type_key("x")
+    assert not commits and not any(previews[-1:])
+ctx.set_content_type(0, 0)
+pump()
+for key in "ghbdtn hello ":
+    assert type_key(key)
+assert commits == ["привет ", "hello "], commits
+for key, state in [(0xffe9, 0), (0xffe1, 8), (0xffe1, (1 << 30) | 9), (0xffe9, (1 << 30) | 8)]:
+    ctx.process_key_event(key, 0, state)
+    pump()
+assert type_key("a")
+assert previews[-1] == "ф", previews
+assert bus.get_global_engine().get_name() == "punto-rs"
+expect_status(True, False, "RU")
+ctx.focus_out()
+pump()
+ctx.focus_in()
+pump()
+indicator.activate_action("pause", None)
+expect_status(True, True, "RU")
+assert not type_key("x")
+assert ctx.process_key_event(0xffc6, 0, 0)
+expect_status(True, False, "RU")
+assert ctx.process_key_event(0xffc5, 0, 0)
+expect_status(True, False, "EN")
+ctx.set_content_type(5, 0)
+pump()
+for key in "ghbdtn":
+    assert type_key(key)
+assert previews[-1] == "ghbdtn"
+assert type_key(" ")
+assert commits[-1] == "привет "
+expect_status(True, False, "RU")
+for key in "ghbdtn":
+    assert type_key(key)
+assert not type_key(".")
+assert commits[-1] == "ghbdtn"
+for key in "com ":
+    assert not type_key(key)
+ctx.set_content_type(0, 0)
+pump()
+assert ctx.process_key_event(0xffc5, 0, 0)
+expect_status(True, False, "EN")
+settings = Path(os.environ["PUNTO_CONFIG"])
+assert settings.parent == Path(os.environ["HOME"])
+tmp = settings.with_suffix(".tmp")
+# Reload the recognition options without restarting the engine.
+tmp.write_text("min_length 8\nsensitivity low\nngrams off\n")
+tmp.replace(settings)
+for _ in range(6):
+    pump()
+for key in "GHBDTN, ":
+    assert type_key(key)
+assert commits[-1] == "GHBDTN, ", commits
+expect_status(True, False, "EN")
+tmp.write_text("min_length 3\nsensitivity normal\nngrams on\n")
+tmp.replace(settings)
+for _ in range(6):
+    pump()
+for key in "GHBDTN, ":
+    assert type_key(key)
+assert commits[-1] == "ПРИВЕТ, ", commits
+expect_status(True, False, "RU")
+for key in "hello. ":
+    assert type_key(key)
+assert commits[-1] == "hello. ", commits
+expect_status(True, False, "EN")
+before = len(commits)
+for purpose, hints in [(8, 0), (9, 0), (0, 1 << 11), (0, 1 << 12)]:
+    ctx.set_content_type(purpose, hints)
+    pump()
+    for key in "ghbdtn ":
+        assert not type_key(key)
+    assert len(commits) == before and not any(previews[-1:])
+    expect_status(True, False, "EN")
+ctx.set_content_type(0, 0)
+pump()
+# The real settings app is not on this isolated bus. Capture suggestions
+# directly, without exposing input in status or writing any learned rule.
+offers = []
+actions = Gio.SimpleActionGroup()
+offer = Gio.SimpleAction.new("suggest", GLib.VariantType.new("(sb)"))
+offer.connect("activate", lambda _, value: offers.append(value.unpack()))
+actions.add_action(offer)
+session.export_action_group("/io/github/puntors/Settings", actions)
+Gio.bus_own_name_on_connection(session, "io.github.puntors.Settings", Gio.BusNameOwnerFlags.NONE)
+pump()
+for purpose, hints in [(8,0),(9,0),(0,1<<11),(0,1<<12)]:
+    ctx.set_content_type(purpose, hints)
+    pump()
+    for _ in range(3):
+        for c in "helo":
+            assert not ctx.process_key_event(ord(c),0,0)
+        assert not ctx.process_key_event(0xff1b,0,0)
+        assert not ctx.process_key_event(32,0,0)
+assert not offers
+ctx.set_content_type(5,0)
+pump()
+for c in "helo ":
+    assert type_key(c)
+assert commits[-1] == "helo "
+ctx.set_content_type(0,0)
+pump()
+for c in "helo ":
+    assert type_key(c)
+assert commits[-1] == "hello "
+for i in range(3):
+    for c in "helo":
+        assert type_key(c)
+    assert ctx.process_key_event(0xff1b,0,0)
+    assert type_key(" ")
+    assert commits[-1] == "helo "
+    assert offers == ([] if i < 2 else [("helo", False)]), offers
+assert "helo" not in settings.read_text()
+tmp.write_text("mode original\n")
+tmp.replace(settings)
+for _ in range(6):
+    pump()
+assert type_key("f")
+assert type_key(" ")
+assert commits[-1] == "а "
+assert ctx.process_key_event(0xffc5,0,0)
+expect_status(True, False, "EN")
+tmp.write_text("pause F10\nkeep ghbdtn\n")
+tmp.replace(settings)
+for _ in range(6):
+    pump()
+assert not ctx.process_key_event(0xffc6, 0, 0)
+assert ctx.process_key_event(0xffc7, 0, 0)
+expect_status(True, True, "EN")
+ctx.set_content_type(8, 0)
+pump()
+assert not ctx.process_key_event(0xffc7, 0, 0)
+expect_status(True, True, "EN")
+ctx.set_content_type(0, 0)
+pump()
+assert ctx.process_key_event(0xffc7, 0, 0)
+expect_status(True, False, "EN")
+for key in "ghbdtn ":
+    assert type_key(key)
+assert commits[-1] == "ghbdtn ", commits
+ctx.focus_out()
+pump()
+print("IBus: private fields, focus, preedit and RU/EN passed")

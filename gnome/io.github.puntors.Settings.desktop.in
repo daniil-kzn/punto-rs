@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Punto RS
+Comment=Раскладка, горячие клавиши и словарь
+Exec="@BINARY@"
+Icon=io.github.puntors.Settings
+Terminal=false
+Categories=Settings;
+Keywords=Punto;IBus;keyboard;раскладка;клавиатура;
