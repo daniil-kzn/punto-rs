@@ -2,6 +2,15 @@ use adw::prelude::*;
 use gio::glib;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+pub(super) fn settings(id: &str) -> Option<gio::Settings> {
+    let schema = gio::SettingsSchemaSource::default()?.lookup(id, true)?;
+    Some(gio::Settings::new_full(
+        &schema,
+        None::<&gio::SettingsBackend>,
+        None,
+    ))
+}
+
 type Source = (String, String);
 
 fn punto() -> Source {
@@ -17,7 +26,9 @@ pub fn prepare() -> Result<(), glib::BoolError> {
     if !super::window::autostart_path().is_file() {
         return Ok(());
     }
-    let settings = gio::Settings::new("org.gnome.desktop.input-sources");
+    let Some(settings) = settings("org.gnome.desktop.input-sources") else {
+        return Ok(());
+    };
     let target = punto();
     if !sources(&settings, "sources").contains(&target) {
         return Ok(());
@@ -35,7 +46,9 @@ pub fn prepare() -> Result<(), glib::BoolError> {
 // Rely on the engine's own enable signal, not just the CLI exit status.
 // Stop permanently on first success so later manual switches stay in effect.
 pub async fn verify(app: adw::Application, activated: Rc<Cell<bool>>) {
-    let settings = gio::Settings::new("org.gnome.desktop.input-sources");
+    let Some(settings) = settings("org.gnome.desktop.input-sources") else {
+        return;
+    };
     for delay in [2, 2, 3, 5, 8, 10] {
         glib::timeout_future(Duration::from_secs(delay)).await;
         if activated.get() || !sources(&settings, "sources").contains(&punto()) {
@@ -61,7 +74,7 @@ pub async fn verify(app: adw::Application, activated: Rc<Cell<bool>>) {
     if !activated.get() {
         let note = gio::Notification::new("Punto RS");
         note.set_body(Some(
-            "Не удалось активировать источник ввода. Выберите Punto RS через Alt+Z.",
+            "Не удалось активировать источник ввода. Выберите Punto RS в меню раскладок GNOME.",
         ));
         app.send_notification(Some("startup"), &note);
     }

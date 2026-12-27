@@ -15,7 +15,51 @@ pub struct Preferences {
     pub(crate) prefixes: HashSet<String>,
 }
 
+#[cfg(unix)]
+pub(crate) fn checked_parent(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    verify_owner(meta.uid(), meta.mode())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    Ok(file)
+}
+
 impl Preferences {
+    // Restore only the standard per-user configuration, never an arbitrary override.
+    #[cfg(unix)]
+    pub fn ensure_installed(path: &Path) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if !path.ends_with(".local/share/punto-rs/preferences.txt")
+            || path.symlink_metadata().is_ok()
+        {
+            return Ok(());
+        }
+        let parent = checked_parent(path).map_err(|e| e.to_string())?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(mut f) => f
+                .write_all(include_bytes!("../data/preferences.txt"))
+                .and_then(|_| f.sync_all())
+                .and_then(|_| parent.sync_all())
+                .map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::read(path)
             .and_then(|s| Self::parse(&s))
@@ -23,6 +67,10 @@ impl Preferences {
     }
 
     pub(crate) fn read(path: &Path) -> Result<Zeroizing<String>, String> {
+        #[cfg(unix)]
+        if path.ends_with(".local/share/punto-rs/preferences.txt") {
+            checked_parent(path).map_err(|e| e.to_string())?;
+        }
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -164,6 +212,34 @@ mod tests {
         assert!(Preferences::load(&path).is_err());
         fs::write(&path, [0xff]).unwrap();
         assert!(Preferences::load(&path).is_err());
+        let installed = dir.join(".local/share/punto-rs");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&installed)
+            .unwrap();
+        let config = installed.join("preferences.txt");
+        Preferences::ensure_installed(&config).unwrap();
+        assert!(Preferences::load(&config).is_ok());
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Preferences::load(&config).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn keep_does_not_replace_valid_words_in_the_other_layout() {
+    for mode in ["original", "enhanced", "hybrid"] {
+        for rule in ["keep", "learn-keep"] {
+            let prefs = Preferences::parse(&format!(
+                "mode {mode}\n{rule} ghbdtn\n{rule} net\n{rule} rust\n"
+            ))
+            .unwrap();
+            let d = crate::Detector::new(prefs);
+            for w in ["ghbdtn", "привет", "тут"] {
+                assert_eq!(d.correct(w), w, "{mode}: {rule}");
+            }
+            assert_eq!(d.correct("кгые"), "rust");
+        }
     }
 }

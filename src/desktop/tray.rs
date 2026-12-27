@@ -40,7 +40,7 @@ impl ksni::Tray for Indicator {
                 label: if self.state.active() {
                     self.state.button()
                 } else {
-                    "Выберите PS через Alt+Z"
+                    "Выберите PS в меню раскладок GNOME"
                 }
                 .into(),
                 enabled: self.state.active(),
@@ -100,7 +100,7 @@ fn icon(state: Status, size: i32) -> Option<ksni::Icon> {
     }
     let mut data = surface.data().ok()?.to_vec();
     if cfg!(target_endian = "little") {
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.reverse();
         }
     }

@@ -144,6 +144,16 @@ assert previews[-1] == "ghbdtn"
 assert type_key(" ")
 assert commits[-1] == "привет "
 expect_status(True, False, "RU")
+for keys, expected in [("vbh", "мир"), ("vj;yj", "можно"), ("[jxe", "хочу")]:
+    for key in keys:
+        assert type_key(key)
+    assert previews[-1] == expected, previews
+    assert type_key(" ")
+    assert commits[-1] == expected + " "
+# A new address starts in EN with a fresh selection.
+assert ctx.process_key_event(0xffc5, 0, 0)
+ctx.reset()
+pump()
 for key in "ghbdtn":
     assert type_key(key)
 assert not type_key(".")
@@ -152,7 +162,6 @@ for key in "com ":
     assert not type_key(key)
 ctx.set_content_type(0, 0)
 pump()
-assert ctx.process_key_event(0xffc5, 0, 0)
 expect_status(True, False, "EN")
 settings = Path(os.environ["PUNTO_CONFIG"])
 assert settings.parent == Path(os.environ["HOME"])
@@ -190,6 +199,15 @@ ctx.set_content_type(0, 0)
 pump()
 # The real settings app is not on this isolated bus. Capture suggestions
 # directly, without exposing input in status or writing any learned rule.
+def cancel_helo():
+    for ch in "helo":
+        assert type_key(ch)
+    assert ctx.process_key_event(0xff1b,0,0)
+    assert type_key(" ")
+    assert commits[-1] == "helo "
+
+for _ in range(3):
+    cancel_helo()
 offers = []
 actions = Gio.SimpleActionGroup()
 offer = Gio.SimpleAction.new("suggest", GLib.VariantType.new("(sb)"))
@@ -197,6 +215,17 @@ offer.connect("activate", lambda _, value: offers.append(value.unpack()))
 actions.add_action(offer)
 session.export_action_group("/io/github/puntors/Settings", actions)
 Gio.bus_own_name_on_connection(session, "io.github.puntors.Settings", Gio.BusNameOwnerFlags.NONE)
+pump()
+offer.set_enabled(False)
+pump()
+cancel_helo()
+assert not offers
+offer.set_enabled(True)
+pump()
+cancel_helo()
+assert offers == [("helo", False)], offers
+offers.clear()
+indicator.activate_action("clear-learning", None)
 pump()
 for purpose, hints in [(8,0),(9,0),(0,1<<11),(0,1<<12)]:
     ctx.set_content_type(purpose, hints)
@@ -213,7 +242,7 @@ tmp.write_text("private_fields on\n")
 tmp.replace(settings)
 for _ in range(6):
     pump()
-for purpose, extra in [(8, 0), (9, 0), (6, 0), (10, 0), (0, 1 << 12),
+for purpose, extra in [(8, 0), (9, 0), (6, 0), (10, 0), (10, 2), (0, 1 << 12),
                        (5, 1 << 12), (0, 1 << 13), (0, 1 << 31)]:
     ctx.set_content_type(purpose, private | extra)
     pump()
@@ -252,6 +281,19 @@ for _ in range(3):
     assert commits[-1] == "helo "
 assert not offers
 assert settings.read_text() == "private_fields on\n"
+# Reload without a content change must clear the old preedit.
+assert type_key("g")
+assert previews[-1]
+tmp.write_text("private_fields off\n")
+tmp.replace(settings)
+for _ in range(6):
+    pump()
+assert not type_key("h")
+assert previews[-1] == ""
+tmp.write_text("private_fields on\n")
+tmp.replace(settings)
+for _ in range(6):
+    pump()
 # Do not carry private preedit into an ordinary field. The first public
 # learning offer below must still require three fresh corrections.
 assert type_key("g")
@@ -266,11 +308,7 @@ for c in "helo ":
     assert type_key(c)
 assert commits[-1] == "hello "
 for i in range(3):
-    for c in "helo":
-        assert type_key(c)
-    assert ctx.process_key_event(0xff1b,0,0)
-    assert type_key(" ")
-    assert commits[-1] == "helo "
+    cancel_helo()
     assert offers == ([] if i < 2 else [("helo", False)]), offers
 assert "helo" not in settings.read_text()
 tmp.write_text("mode original\n")

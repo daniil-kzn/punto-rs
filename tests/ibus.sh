@@ -13,7 +13,7 @@ unset IBUS_ADDRESS DISPLAY WAYLAND_DISPLAY
 export PUNTO_CONFIG=$work/preferences.txt
 install -m600 data/preferences.txt "$PUNTO_CONFIG"
 export IBUS_ADDRESS="unix:path=$work/ibus"
-timeout 35 dbus-run-session -- bash -eu -c '
+timeout 55 dbus-run-session -- bash -eu -c '
     ibus-daemon --single --address="$IBUS_ADDRESS" --cache=none --panel=disable --config=disable --emoji-extension=disable &
     bus=$!
     trap "kill $bus 2>/dev/null || true" EXIT

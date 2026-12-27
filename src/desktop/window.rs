@@ -49,10 +49,23 @@ pub(super) fn autostart_path() -> PathBuf {
         .join("autostart")
         .join(format!("{ID}.desktop"))
 }
+fn remove_autostart(path: &std::path::Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+#[test]
+fn disabling_missing_autostart_is_idempotent() {
+    let path = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+    remove_autostart(&path).unwrap();
+    remove_autostart(&path).unwrap();
+}
+
 fn autostart(on: bool) -> Result<(), String> {
     let path = autostart_path();
     if !on {
-        return fs::remove_file(path).map_err(|e| e.to_string());
+        return remove_autostart(&path).map_err(|e| e.to_string());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = exe.to_str().ok_or("Путь не поддерживается")?;
@@ -201,6 +214,7 @@ fn recognition(page: &adw::PreferencesPage, overlay: &adw::ToastOverlay, prefs: 
     let entry = gtk::Entry::builder()
         .placeholder_text("ghbdtn,")
         .max_length(64)
+        .input_purpose(gtk::InputPurpose::Terminal)
         .input_hints(gtk::InputHints::PRIVATE | gtk::InputHints::NO_SPELLCHECK)
         .hexpand(true)
         .build();
@@ -261,6 +275,18 @@ fn recognition(page: &adw::PreferencesPage, overlay: &adw::ToastOverlay, prefs: 
     });
 }
 
+fn source_shortcut() -> String {
+    super::login::settings("org.gnome.desktop.wm.keybindings")
+        .and_then(|s| {
+            s.strv("switch-input-source")
+                .iter()
+                .find_map(|key| gtk::accelerator_parse(key.as_str()))
+        })
+        .map(|(key, mods)| gtk::accelerator_get_label(key, mods).to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Переключение источника ввода".into())
+}
+
 fn shortcuts(page: &adw::PreferencesPage, overlay: &adw::ToastOverlay, prefs: &Preferences) {
     let g = group(page, "Действия в Punto RS");
     for (i, title) in [
@@ -292,7 +318,7 @@ fn shortcuts(page: &adw::PreferencesPage, overlay: &adw::ToastOverlay, prefs: &P
     let note = group(page, "Системная комбинация");
     info(
         &note,
-        "Alt+Z",
+        &source_shortcut(),
         "Меняет источник ввода в GNOME. Настраивается в параметрах клавиатуры системы.",
     );
 }
@@ -350,6 +376,7 @@ fn rules(
         } else {
             "Слово"
         })
+        .input_purpose(gtk::InputPurpose::Terminal)
         .input_hints(gtk::InputHints::PRIVATE | gtk::InputHints::NO_SPELLCHECK)
         .hexpand(true)
         .build();
@@ -477,7 +504,10 @@ impl Window {
         list.select_row(list.row_at_index(0).as_ref());
         let prefs = config_path()
             .ok_or("Нет файла настроек".to_string())
-            .and_then(|path| Preferences::load(&path))
+            .and_then(|path| {
+                Preferences::ensure_installed(&path)?;
+                Preferences::load(&path)
+            })
             .unwrap_or_else(|e| {
                 toast(&overlay, &e);
                 for p in &pages[..7] {
@@ -533,7 +563,7 @@ impl Window {
             "notify",
             s.notify,
         );
-        toggle(
+        let sound = toggle(
             &feedback,
             &overlay,
             "Звук",
@@ -541,6 +571,10 @@ impl Window {
             "sound",
             s.sound,
         );
+        if !std::path::Path::new("/usr/bin/canberra-gtk-play").is_file() {
+            sound.set_sensitive(false);
+            sound.set_subtitle("Установите gnome-session-canberra для звуковых уведомлений");
+        }
         recognition(&pages[1], &overlay, &prefs);
         shortcuts(&pages[2], &overlay, &prefs);
         rules(
@@ -619,7 +653,7 @@ impl Window {
         } else if s.active() {
             "Автопереключение включено"
         } else {
-            "Выберите Punto RS через Alt+Z"
+            "Выберите Punto RS в меню раскладок GNOME"
         });
         self.pause.set_visible(s.active());
         self.pause.set_label(s.button());

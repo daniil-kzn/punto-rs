@@ -135,12 +135,17 @@ fn controls_disable_each_kind() {
 fn confirmation_deletion_reset_and_manual_priority() {
     use punto_rs::settings::editor::{atomic_write, edit};
     let root = std::env::temp_dir().join(format!("ps-learning-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
     let path = root.join("preferences.txt");
     let initial = "keep rust\nswitch testword\nprefix xyz\n";
     atomic_write(&path, initial).unwrap();
     assert!(edit(&path, "learn-switch", "rust", false).is_err());
     assert!(edit(&path, "learn-switch", "xyzabc", false).is_err());
+    assert!(edit(&path, "learn-switch", "Xyzabc", false).is_err());
     edit(&path, "learn-keep", "helo", false).unwrap();
     edit(&path, "learn-switch", "foobar", false).unwrap();
     let d = Detector::new(Preferences::load(&path).unwrap());
@@ -151,4 +156,15 @@ fn confirmation_deletion_reset_and_manual_priority() {
     edit(&path, "clear-learned", "all", true).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn empty_config_override_uses_default_path() {
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_punto-rs"))
+        .env("PUNTO_CONFIG", "")
+        .args(["--check", "ghbdtn"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, "привет\n".as_bytes());
 }

@@ -122,6 +122,12 @@ fn nearest(word: &str, layout: Layout, s: Settings) -> Option<&'static str> {
         Sensitivity::High => 16,
     };
     let freq = frequency(candidate);
+    if original >= 8
+        && candidate.chars().count() < word.chars().count()
+        && s.typo_level != Sensitivity::High
+    {
+        return None;
+    }
     let len = word.chars().count();
     let bonus = best.score - freq;
     if s.typo_level != Sensitivity::High {
@@ -209,7 +215,10 @@ impl Detector {
             return None;
         }
         let lower = Zeroizing::new(base.to_lowercase());
-        if !eligible(&lower)
+        if (base != word && source == Layout::En && super::known_key_word(word))
+            || (s.mode == crate::settings::Mode::Hybrid
+                && self.dictionary.find(base, &lower) == Some(super::Action::Keep))
+            || !eligible(&lower)
             || self.has_rule(&lower)
             || self.has_rule(&Zeroizing::new(word.to_lowercase()))
         {

@@ -19,6 +19,7 @@ struct Runtime {
     _monitor: Option<gio::FileMonitor>,
     connection: Option<gio::DBusConnection>,
     learning: Learning,
+    suggestions: Option<(String, gio::DBusActionGroup)>,
 }
 
 impl Runtime {
@@ -62,6 +63,18 @@ pub fn start(detector: Detector) -> Result<(), String> {
     if let Some(bus) = &connection
         && bus.export_action_group(OBJECT, &actions).is_ok()
     {
+        gio::bus_watch_name_on_connection(
+            bus,
+            "io.github.puntors.Settings",
+            gio::BusNameWatcherFlags::NONE,
+            |conn, _, owner| {
+                let group =
+                    gio::DBusActionGroup::get(&conn, Some(owner), "/io/github/puntors/Settings");
+                group.list_actions();
+                update(|r| r.suggestions = Some((owner.to_owned(), group)));
+            },
+            |_, _| update(|r| r.suggestions = None),
+        );
         gio::bus_own_name_on_connection(
             bus,
             BUS,
@@ -80,7 +93,8 @@ pub fn start(detector: Detector) -> Result<(), String> {
                     if p.settings.enabled != r.detector.settings().enabled {
                         r.paused = !p.settings.enabled;
                     }
-                    if p.settings.learning != r.detector.settings().learning
+                    if r.detector.learned_changed(&p)
+                        || p.settings.learning != r.detector.settings().learning
                         || p.settings.repetitions != r.detector.settings().repetitions
                     {
                         r.learning = Learning::default();
@@ -100,6 +114,7 @@ pub fn start(detector: Detector) -> Result<(), String> {
         _monitor: monitor,
         connection,
         learning: Learning::default(),
+        suggestions: None,
     };
     runtime.publish();
     SESSION.with(|s| {
@@ -133,30 +148,41 @@ pub fn key(field: &mut Field, content: Content, key: u32, state: u32) -> Output 
             && state & !(2 | 16) == 0
             && !r.paused
             && field.focused
-            && content.purpose == 0
+            && content.purpose == Content::TEXT
             && content.allowed(false) // Never learn from PRIVATE, even with correction enabled.
             && let Some(bus) = &r.connection
             && let Some((word, switch)) = r.learning.observe(&field.buffer, &r.detector)
         {
-            let data = (word.as_str(), switch).to_variant();
-            let args = (
-                "suggest",
-                vec![data],
-                std::collections::HashMap::<String, glib::Variant>::new(),
-            )
-                .to_variant();
-            bus.call(
-                Some("io.github.puntors.Settings"),
-                "/io/github/puntors/Settings",
-                "org.gtk.Actions",
-                "Activate",
-                Some(&args),
-                None,
-                gio::DBusCallFlags::NO_AUTO_START,
-                1000,
-                gio::Cancellable::NONE,
-                |_| {},
-            );
+            let token = r.learning.offer_key(&word, switch);
+            if let Some((owner, group)) = &r.suggestions
+                && group.is_action_enabled("suggest")
+            {
+                let data = (word.as_str(), switch).to_variant();
+                let args = (
+                    "suggest",
+                    vec![data],
+                    std::collections::HashMap::<String, glib::Variant>::new(),
+                )
+                    .to_variant();
+                bus.call(
+                    Some(owner),
+                    "/io/github/puntors/Settings",
+                    "org.gtk.Actions",
+                    "Activate",
+                    Some(&args),
+                    None,
+                    gio::DBusCallFlags::NO_AUTO_START,
+                    1000,
+                    gio::Cancellable::NONE,
+                    move |result| {
+                        if result.is_err() {
+                            update(|r| r.learning.undelivered(token));
+                        }
+                    },
+                );
+            } else {
+                r.learning.undelivered(token);
+            }
         }
         let output = field.key(&r.detector, content, key, state);
         let layout = field.buffer.layout();

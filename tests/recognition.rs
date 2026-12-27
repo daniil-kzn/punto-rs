@@ -4,6 +4,20 @@ use punto_rs::{Buffer, Detector, Layout, Preferences, settings::Sensitivity};
 fn punctuation_case_and_dual_use_keys() {
     let d = Detector::new(Preferences::default());
     for (input, expected) in [
+        ("k.lb", "люди"),
+        ("rk.x", "ключ"),
+        ("gk.c", "плюс"),
+        ("rjvgm.nth", "компьютер"),
+        ("drk.xbnm", "включить"),
+        ("<eltn", "Будет"),
+        ("{jhjij", "Хорошо"),
+        (":bpym", "Жизнь"),
+        (r#""njn"#, "Этот"),
+        (r#""ghbdtn""#, r#""привет""#),
+        ("руддщбцщкдв", "hello,world"),
+        ("РУДДЩБЦЩКДВ", "HELLO,WORLD"),
+        (r#""njn!"#, "Этот!"),
+        (r#""njn,"#, "Этот,"),
         ("ghbdtn,", "привет,"),
         ("ghbdtn.", "привет."),
         ("ghbdtn...", "привет..."),
@@ -52,6 +66,10 @@ fn correct_words_code_and_hosts_are_preserved() {
         "getUserId",
         "user_name",
         "git",
+        "a<b",
+        "github.com",
+        "example.org",
+        "foo.local",
         "ghbdtn.com",
         "ghbdtn.com.",
         "https://ghbdtn.ru/test",
@@ -145,4 +163,23 @@ fn original_and_hybrid_respect_dictionary_and_manual_rules() {
             }
         );
     }
+}
+
+#[test]
+fn exact_translation_beats_typo_repair() {
+    let mut prefs = Preferences::default();
+    prefs.settings.typo_level = Sensitivity::High;
+    assert_eq!(Detector::new(prefs).correct("gjplhfdkz."), "поздравляю");
+    let d = Detector::new(Preferences::default());
+    for name in ["Mooney", "Haas", "putt"] {
+        assert_eq!(d.correct(name), name);
+    }
+}
+
+#[test]
+fn hybrid_keeps_dictionary_exclusions_before_spelling() {
+    let mut prefs = Preferences::default();
+    prefs.settings.mode = punto_rs::settings::Mode::Hybrid;
+    prefs.settings.typo_level = Sensitivity::High;
+    assert_eq!(Detector::new(prefs).correct("gfor"), "gfor");
 }

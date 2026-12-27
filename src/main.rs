@@ -7,6 +7,10 @@ use zeroize::Zeroizing;
 
 fn load() -> Result<Detector, String> {
     let path = config_path();
+    #[cfg(unix)]
+    if let Some(path) = &path {
+        Preferences::ensure_installed(path)?;
+    }
     let preferences = path
         .as_deref()
         .map(Preferences::load)

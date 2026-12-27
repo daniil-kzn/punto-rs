@@ -14,6 +14,17 @@ pub struct Learning {
 }
 
 impl Learning {
+    pub fn offer_key(&self, word: &str, switch: bool) -> u64 {
+        self.salt.hash_one((word, switch))
+    }
+
+    // Retry only on the next explicit correction. Do not retain the word.
+    pub fn undelivered(&mut self, key: u64) {
+        if let Some(count) = self.counts.get_mut(&key) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
     pub fn observe(
         &mut self,
         buffer: &Buffer,
@@ -24,7 +35,7 @@ impl Learning {
             return None;
         }
         let (word, sw) = buffer.feedback(detector)?;
-        let key = self.salt.hash_one((word.as_str(), sw));
+        let key = self.offer_key(&word, sw);
         if self.counts.len() >= 256 && !self.counts.contains_key(&key) {
             self.counts.clear();
         }

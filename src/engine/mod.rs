@@ -13,21 +13,35 @@ use language::{frequency, plausibility};
 use zeroize::Zeroizing;
 
 pub struct Detector {
-    dictionary: Dictionary,
+    dictionary: &'static Dictionary,
     preferences: Preferences,
 }
 
 impl Detector {
     pub fn new(preferences: Preferences) -> Self {
+        static DICTIONARY: std::sync::LazyLock<Dictionary> =
+            std::sync::LazyLock::new(Dictionary::load);
         language::prepare();
         Self {
-            dictionary: Dictionary::load(),
+            dictionary: &DICTIONARY,
             preferences,
         }
     }
 
     pub fn settings(&self) -> crate::settings::Settings {
         self.preferences.settings
+    }
+
+    pub fn learned_changed(&self, next: &Preferences) -> bool {
+        self.preferences.learned != next.learned
+    }
+
+    fn keep_target(&self, target: &str) -> bool {
+        self.preferences
+            .exact
+            .get(target)
+            .or_else(|| self.preferences.learned.get(target))
+            == Some(&false)
     }
 
     pub fn update_preferences(&mut self, preferences: Preferences) {
@@ -116,10 +130,11 @@ impl Detector {
             }
             let translated = Zeroizing::new(convert(base, source));
             let alt = Zeroizing::new(translated.to_lowercase());
-            if self.preferences.exact.get(alt.as_str()) == Some(&false)
-                || self.preferences.learned.get(alt.as_str()) == Some(&false)
-            {
-                return d.result(true, "Пользовательское исключение в другой раскладке");
+            if self.keep_target(&alt) {
+                return d.result(
+                    frequency(&lower) == 0,
+                    "Пользовательское исключение в другой раскладке",
+                );
             }
             return d.result(
                 self.dictionary.original(base, &translated, minus),
@@ -144,8 +159,28 @@ impl Detector {
         {
             return d.result(false, "Неоднозначная пунктуация");
         }
-        if self.preferences.exact.get(target) == Some(&false) {
-            return d.result(true, "В другой раскладке слово из исключений");
+        if self.keep_target(target) {
+            return d.result(
+                frequency(&lower) == 0,
+                "В другой раскладке слово из исключений",
+            );
+        }
+        if source == Layout::Ru
+            && frequency(&lower) == 0
+            && let Some((l, r)) = target.split_once([',', '<'])
+            && l.len() >= 3
+            && r.len() >= 3
+            && frequency(l) > 0
+            && frequency(r) > 0
+            && let Some((left, right)) = base.split_once(['б', 'Б'])
+            && self.decide(left, finished).switch
+            && self.decide(right, finished).switch
+        {
+            return Decision {
+                comma: Some(start + left.len()),
+                ..d
+            }
+            .result(true, "Два слова в другой раскладке");
         }
         if !target.chars().all(|c| matches!(c,'а'..='я'|'ё'|'a'..='z')) {
             return d.result(false, "Смешанный формат");
@@ -257,7 +292,7 @@ impl Decision {
         text.push_str(&word[..self.start]);
         text.extend(word[self.start..self.end].char_indices().map(|(i, ch)| {
             if self.comma == Some(self.start + i) {
-                ch
+                ','
             } else {
                 layout.map(ch)
             }
@@ -270,6 +305,16 @@ impl Decision {
 // Comma, period, brackets and quotes can also be Russian letters.
 // Prefer a complete known translation before detaching ambiguous punctuation.
 fn bounds(word: &str, layout: Layout) -> (usize, usize) {
+    if layout == Layout::En && word.starts_with([':', '"']) {
+        for stem in [
+            word,
+            word.trim_end_matches(['!', '?', '…', '.', ',', ';', ':']),
+        ] {
+            if known_key_word(stem) {
+                return (0, stem.len());
+            }
+        }
+    }
     let paired = |c: char| "!?…()«»“”\"".contains(c);
     let inside = word.trim_matches(paired);
     let left = word.len() - word.trim_start_matches(paired).len();
@@ -332,8 +377,43 @@ fn command(word: &str) -> bool {
     KEYWORDS.contains(&word)
 }
 
+// A punctuation key may be a Russian letter. Require a complete dictionary
+// match, never a partial match in a URL, quoted expression or operator.
+fn known_key_word(word: &str) -> bool {
+    if !word.is_ascii() || word.len() < 3 || word.starts_with('"') && word.ends_with('"') {
+        return false;
+    }
+    let mapped = Zeroizing::new(convert(word, Layout::En));
+    mapped.chars().all(char::is_alphabetic) && frequency(&Zeroizing::new(mapped.to_lowercase())) > 0
+}
+
 fn protected(word: &str, lower: &str) -> bool {
     let host = word.trim_end_matches('.');
+    let shifted = word.starts_with(['<', '>', '{', '}', ':', '"'])
+        && word[1..].chars().all(|c| c.is_ascii_alphabetic());
+    let dotted = word.split_once('.').is_some_and(|(l, r)| {
+        !l.is_empty()
+            && !r.is_empty()
+            && !r.contains('.')
+            && !matches!(
+                r.to_ascii_lowercase().as_str(),
+                "com"
+                    | "net"
+                    | "org"
+                    | "ru"
+                    | "io"
+                    | "dev"
+                    | "local"
+                    | "test"
+                    | "app"
+                    | "edu"
+                    | "gov"
+                    | "co"
+            )
+    });
+    if (shifted || dotted) && known_key_word(word) {
+        return false;
+    }
     (word.chars().any(char::is_lowercase)
         && word
             .chars()

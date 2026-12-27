@@ -12,6 +12,7 @@ struct Field {
     bypass: bool,
     chord_pending: bool,
     address_literal: bool,
+    search: bool,
 }
 
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
@@ -21,27 +22,37 @@ struct Content {
 }
 
 impl Content {
+    const TEXT: u32 = 0;
+    const ALPHA: u32 = 1;
+    const URL: u32 = 5;
+    const NAME: u32 = 7;
     const PRIVATE: u32 = 1 << 11;
 
     fn allowed(self, private_fields: bool) -> bool {
         // HIDDEN_TEXT, LATIN and unknown hints always bypass the engine.
-        const UNSAFE_HINTS: u32 = (1 << 12) | (1 << 13);
+        const HIDDEN_TEXT: u32 = 1 << 12;
+        const LATIN: u32 = 1 << 13;
+        const UNSAFE_HINTS: u32 = HIDDEN_TEXT | LATIN;
         const KNOWN_HINTS: u32 = (1 << 15) - 1;
         if self.hints & (UNSAFE_HINTS | !KNOWN_HINTS) != 0 {
             return false;
         }
         if self.hints & Self::PRIVATE != 0 {
             // Only FREE_FORM and URL are needed for search and the omnibox.
-            return private_fields && matches!(self.purpose, 0 | 5);
+            return private_fields && matches!(self.purpose, Self::TEXT | Self::URL);
         }
         // FREE_FORM is valid without hints (e.g. Electron). Other purposes
         // including passwords, PIN, email and terminals pass through.
-        matches!(self.purpose, 0 | 1 | 5 | 7)
+        matches!(
+            self.purpose,
+            Self::TEXT | Self::ALPHA | Self::URL | Self::NAME
+        )
     }
 }
 
 enum Output {
     Pass,
+    ClearAndPass,
     Handled,
     Preview(Zeroizing<String>),
     Commit(Zeroizing<String>, bool),
@@ -51,6 +62,7 @@ impl Field {
     fn reset(&mut self) {
         self.chord_pending = false;
         self.address_literal = false;
+        self.search = false;
         self.buffer.clear();
     }
     fn focus(&mut self, focused: bool) {
@@ -70,12 +82,27 @@ impl Field {
             Output::Commit(text, handled)
         }
     }
+    fn toggle(&mut self, det: &Detector, content: Content) {
+        if content.purpose == Content::URL && !self.buffer.is_empty() {
+            if !self.search && self.buffer.layout() == punto_rs::Layout::En {
+                // In the first URL token the visible preview is literal.
+                self.buffer.cancel();
+            }
+            self.search = true;
+        }
+        self.buffer.toggle(det);
+    }
     fn key(&mut self, det: &Detector, content: Content, key: u32, state: u32) -> Output {
         const RELEASE: u32 = 1 << 30;
         const SHORTCUT: u32 = 4 | 8 | 32 | 64 | 128 | (7 << 26);
         if !self.focused || !content.allowed(det.settings().private_fields) {
+            let visible = !self.buffer.is_empty();
             self.reset();
-            return Output::Pass;
+            return if visible {
+                Output::ClearAndPass
+            } else {
+                Output::Pass
+            };
         }
 
         let keys = det.settings().keys;
@@ -95,7 +122,7 @@ impl Field {
             && !self.bypass
             && mask != 0
         {
-            self.buffer.toggle(det);
+            self.toggle(det, content);
             return if self.buffer.is_empty() {
                 Output::Handled
             } else {
@@ -134,7 +161,7 @@ impl Field {
         // Some clients identify a combined search/address box as URL. Only
         // a space confirms a search word. A dot, slash, digit, etc. starts
         // literal passthrough for the rest of the address.
-        if content.purpose == 5 {
+        if content.purpose == Content::URL {
             // The browser owns its inline completion. Committing the raw prefix
             // here can replace the selected suggestion before Chrome sees
             // Enter, Up/Down, Tab/Shift+Tab or Escape.
@@ -145,6 +172,11 @@ impl Field {
                 self.reset();
                 return Output::Pass;
             }
+            if key == 0x20
+                || ffi::character(key).is_some_and(|c| matches!(c,'а'..='я'|'А'..='Я'|'ё'|'Ё'))
+            {
+                self.search = true;
+            }
             if self.address_literal {
                 if key == 0x20
                     || state & SHORTCUT != 0
@@ -154,7 +186,8 @@ impl Field {
                 }
                 return Output::Pass;
             }
-            if key != 0x20
+            if !self.search
+                && self.buffer.layout() == punto_rs::Layout::En
                 && key != 0xff08
                 && !matches_key(keys[1])
                 && !matches_key(keys[3])
@@ -172,17 +205,17 @@ impl Field {
             }
         }
         match key {
-            _ if matches_key(keys[1]) => self.buffer.toggle(det),
+            _ if matches_key(keys[1]) => self.toggle(det, content),
             _ if matches_key(keys[3]) && !self.buffer.is_empty() => self.buffer.cancel(),
             _ if state & SHORTCUT != 0 => return self.finish(det, false),
-            0xff0d | 0xff8d if content.purpose != 5 && !self.buffer.is_empty() => {
+            0xff0d | 0xff8d if content.purpose != Content::URL && !self.buffer.is_empty() => {
                 let word = self.buffer.finish(det);
                 self.buffer.clear();
                 return Output::Commit(word, false);
             }
             0xff08 if !self.buffer.is_empty() => self.buffer.backspace(),
             0x20 => {
-                let mut word = self.buffer.complete(det, content.purpose != 5);
+                let mut word = self.buffer.complete(det, content.purpose != Content::URL);
                 self.buffer.delimiter(' ');
                 if word.is_empty() {
                     return Output::Pass;
@@ -208,7 +241,10 @@ impl Field {
                 self.buffer.push(ch);
             }
         }
-        if content.purpose == 5 && !matches_key(keys[1]) {
+        if content.purpose == Content::URL
+            && !self.search
+            && self.buffer.layout() == punto_rs::Layout::En
+        {
             Output::Preview(self.buffer.address_prefix())
         } else {
             Output::Preview(self.buffer.preview(det))
@@ -273,7 +309,7 @@ mod tests {
                     hints: 0
                 }
             ),
-            Output::Pass
+            Output::ClearAndPass
         ));
         assert!(f.buffer.is_empty());
         assert!(matches!(f.key(&detector, PUBLIC, 0x20, 0), Output::Pass));
@@ -395,6 +431,50 @@ mod tests {
     }
 
     #[test]
+    fn address_search_keeps_russian_letters_and_manual_preview() {
+        let d = Detector::new(Preferences::default());
+        let url = Content {
+            purpose: Content::URL,
+            hints: 0,
+        };
+        let mut f = Field::default();
+        f.focus(true);
+        for (keys, word) in [
+            ("ghbdtn", "привет"),
+            ("vbh", "мир"),
+            ("vj;yj", "можно"),
+            ("[jxe", "хочу"),
+            ("k.lb", "люди"),
+        ] {
+            let mut last = Output::Pass;
+            for k in keys.bytes() {
+                last = f.key(&d, url, k.into(), 0);
+            }
+            if keys != "ghbdtn" {
+                assert!(
+                    matches!(last,Output::Preview(ref s) if **s==*word),
+                    "{keys}"
+                );
+            }
+            assert!(
+                matches!(f.key(&d,url,32,0),Output::Commit(s,true) if *s==format!("{word} ")),
+                "{keys}"
+            );
+        }
+        f.focus(true);
+        for k in b"[jxe" {
+            f.key(&d, url, (*k).into(), 0);
+        }
+        assert!(matches!(f.key(&d,url,32,0),Output::Commit(s,true) if *s=="хочу "));
+        f.focus(true);
+        f.key(&d, url, 0xffc5, 0);
+        for k in b"ghbdt" {
+            f.key(&d, url, (*k).into(), 0);
+        }
+        f.key(&d, url, 0xffc5, 0);
+        assert!(matches!(f.key(&d,url,110,0),Output::Preview(s) if *s=="привет"));
+    }
+    #[test]
     fn address_search_only_on_space_preserves_hosts() {
         let d = Detector::new(Preferences::default());
         let url = Content {
@@ -409,6 +489,8 @@ mod tests {
             ("https://ghbdtn.ru/test ", "https://ghbdtn.ru/test "),
             ("localhost:9000 ", "localhost:9000 "),
         ] {
+            let mut f = Field::default();
+            f.focus(true);
             let mut out = String::new();
             for c in typed.chars() {
                 match f.key(&d, url, c as u32, 0) {

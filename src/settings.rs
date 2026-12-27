@@ -185,13 +185,13 @@ impl Settings {
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("PUNTO_CONFIG") {
+    if let Some(path) = std::env::var_os("PUNTO_CONFIG").filter(|p| !p.is_empty()) {
         return Some(path.into());
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let local = dir.join("preferences.txt");
-    if local.is_file() {
+    if local.is_file() || dir.ends_with(".local/share/punto-rs") {
         return Some(local);
     }
     let project = dir
@@ -209,6 +209,8 @@ pub mod editor {
     use zeroize::Zeroizing;
 
     pub fn edit(path: &Path, kind: &str, value: &str, remove: bool) -> Result<Preferences, String> {
+        Preferences::ensure_installed(path)?;
+        crate::config::checked_parent(path).map_err(|e| e.to_string())?;
         let old = Preferences::read(path)?;
         if value.is_empty() || value.chars().any(char::is_whitespace) {
             return Err("Введите одно слово без пробелов".into());
@@ -239,14 +241,15 @@ pub mod editor {
         if !remove {
             if rule {
                 let current = Preferences::parse(&next)?;
+                let lower = value.to_lowercase();
                 if learned
                     && (!current.settings.learning
-                        || current.learned.contains_key(&value.to_lowercase())
-                        || current.prefixes.iter().any(|p| value.starts_with(p)))
+                        || current.learned.contains_key(&lower)
+                        || current.prefixes.iter().any(|p| lower.starts_with(p)))
                 {
                     return Err("Предложение уже неактуально".into());
                 }
-                if kind != "prefix" && current.exact.contains_key(&value.to_lowercase()) {
+                if kind != "prefix" && current.exact.contains_key(&lower) {
                     return Err("Слово уже есть в другом списке".into());
                 }
             }
@@ -260,7 +263,12 @@ pub mod editor {
         Ok(prefs)
     }
     pub fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = fs::File::open(dir)?;
+        let tmp = path.with_extension(format!("tmp-{}", gio::glib::uuid_string_random()));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -269,7 +277,8 @@ pub mod editor {
         let result = file
             .write_all(text.as_bytes())
             .and_then(|_| file.sync_all())
-            .and_then(|_| fs::rename(&tmp, path));
+            .and_then(|_| fs::rename(&tmp, path))
+            .and_then(|_| parent.sync_all());
         if result.is_err() {
             let _ = fs::remove_file(tmp);
         }

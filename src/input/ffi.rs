@@ -87,6 +87,7 @@ unsafe extern "C" {
         notify: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
         flags: c_uint,
     ) -> usize;
+    fn g_object_take_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
     fn g_object_set_data_full(
         object: *mut c_void,
@@ -109,9 +110,12 @@ struct Owned<T>(NonNull<T>);
 impl<T> Owned<T> {
     // SAFETY: caller transfers a new GObject reference to this owner.
     unsafe fn take(p: *mut T) -> Result<Self, String> {
-        NonNull::new(p)
-            .map(Self)
-            .ok_or_else(|| "IBus allocation failed".into())
+        let object = NonNull::new(p).ok_or("IBus allocation failed")?;
+        // Sink only floating references, without incrementing an owned one.
+        unsafe {
+            g_object_take_ref(object.as_ptr().cast());
+        }
+        Ok(Self(object))
     }
     fn ptr(&self) -> *mut T {
         self.0.as_ptr()
@@ -227,6 +231,11 @@ unsafe extern "C" fn key_event(e: *mut Engine, key: u32, _code: u32, state: u32,
     drop(field);
     let (mut text, commit, handled) = match output {
         Output::Pass => return 0,
+        Output::ClearAndPass => {
+            // The input policy changed without a focus or content signal.
+            unsafe { update(engine, c"", 0) };
+            return 0;
+        }
         Output::Handled => return 1,
         Output::Preview(word) => (word, false, true),
         Output::Commit(word, handled) => (word, true, handled),
@@ -288,6 +297,7 @@ unsafe extern "C" fn create(_: *mut Factory, name: Str, conn: *mut Connection) -
         {
             e
         } else {
+            g_object_take_ref(e.cast());
             g_object_unref(e.cast());
             null_mut()
         }

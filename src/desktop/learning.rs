@@ -153,13 +153,20 @@ pub(super) fn setup(
     rules.set_header_suffix(Some(&reset));
     let saved = list(&rules, "Правил пока нет");
     render(&saved, o, p);
+    let action = gio::SimpleAction::new("suggest", Some(&<(String, bool)>::static_variant_type()));
+    action.set_enabled(enabled.is_active());
+    let availability = action.downgrade();
     let q = pending.clone();
     enabled.connect_active_notify(move |row| {
+        if let Some(action) = availability.upgrade() {
+            action.set_enabled(row.is_active());
+        }
         if !row.is_active() {
             clear(&q)
         }
     });
     let queue = pending.clone();
+    let capacity = action.clone();
     let target = saved.clone();
     let overlay = o.downgrade();
     reset.connect_clicked(move |b| {
@@ -172,11 +179,13 @@ pub(super) fn setup(
         dialog.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
         dialog.set_close_response("cancel");
         let (q, l, o, tx) = (queue.clone(), target.clone(), overlay.clone(), tx.clone());
+        let capacity = capacity.clone();
         dialog.connect_response(Some("reset"), move |_, _| {
             let Some(o) = o.upgrade() else { return };
             match save("clear-learned", "all", true) {
                 Ok(p) => {
                     clear(&q);
+                    capacity.set_enabled(p.settings.learning);
                     render(&l, &o, &p);
                     let _ = tx.try_send(Event::ClearLearning);
                 }
@@ -185,10 +194,9 @@ pub(super) fn setup(
         });
         dialog.present(Some(b));
     });
-    let action = gio::SimpleAction::new("suggest", Some(&<(String, bool)>::static_variant_type()));
     let overlay = o.downgrade();
     let application = app.downgrade();
-    action.connect_activate(move |_, v| {
+    action.connect_activate(move |action, v| {
         let Some((word, sw)) = v.and_then(|v| v.get::<(String, bool)>()) else {
             return;
         };
@@ -232,6 +240,7 @@ pub(super) fn setup(
                 saved.clone(),
                 word.clone(),
             );
+            let capacity = action.downgrade();
             b.connect_clicked(move |_| {
                 let (Some(q), Some(r), Some(o)) = (q.upgrade(), r.upgrade(), o.upgrade()) else {
                     return;
@@ -246,10 +255,16 @@ pub(super) fn setup(
                     }
                 }
                 q.remove(&r);
+                if let Some(action) = capacity.upgrade() {
+                    action.set_enabled(true);
+                }
             });
             row.add_suffix(&b);
         }
         pending.append(&row);
+        if i + 1 >= 10 {
+            action.set_enabled(false);
+        }
         if let Some(app) = application.upgrade() {
             let note = gio::Notification::new("Punto RS");
             note.set_body(Some(
