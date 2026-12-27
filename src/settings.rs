@@ -56,6 +56,7 @@ impl Sensitivity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub mode: Mode,
+    pub private_fields: bool,
     pub learning: bool,
     pub repetitions: u8,
     pub typos: bool,
@@ -77,6 +78,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: Mode::Enhanced,
+            private_fields: false,
             learning: true,
             repetitions: 3,
             typos: true,
@@ -112,6 +114,7 @@ impl Settings {
                     _ => return Err("Неизвестный режим".into()),
                 }
             }
+            "private_fields" => self.private_fields = boolean()?,
             "learning" => self.learning = boolean()?,
             "repetitions" => {
                 self.repetitions = value

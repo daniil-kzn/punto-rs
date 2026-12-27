@@ -108,6 +108,34 @@ assert ctx.process_key_event(0xffc6, 0, 0)
 expect_status(True, False, "RU")
 assert ctx.process_key_event(0xffc5, 0, 0)
 expect_status(True, False, "EN")
+# Chrome can change only the PRIVATE hint when switching windows.
+# No private input may reach preedit or affect the next public query.
+private = int(IBus.InputHints.PRIVATE)
+for purpose in (IBus.InputPurpose.FREE_FORM, IBus.InputPurpose.URL):
+    before = len(commits)
+    ctx.set_content_type(purpose, private)
+    pump()
+    preview_count = len(previews)
+    for key in "ghbdtn ":
+        assert not type_key(key)
+    assert len(previews) == preview_count and len(commits) == before
+    expect_status(True, False, "EN")
+
+    ctx.set_content_type(purpose, 0)
+    pump()
+    for key in "ghbdtn ":
+        assert type_key(key)
+    assert commits[before:] == ["привет "]
+    expect_status(True, False, "RU")
+    assert ctx.process_key_event(0xffc5, 0, 0)
+    expect_status(True, False, "EN")
+
+    assert type_key("g")
+    ctx.set_content_type(purpose, private)
+    pump()
+    assert not previews[-1] and not type_key(" ")
+    assert len(commits) == before + 1
+
 ctx.set_content_type(5, 0)
 pump()
 for key in "ghbdtn":
@@ -179,6 +207,54 @@ for purpose, hints in [(8,0),(9,0),(0,1<<11),(0,1<<12)]:
         assert not ctx.process_key_event(0xff1b,0,0)
         assert not ctx.process_key_event(32,0,0)
 assert not offers
+
+# Opting in enables correction, never learning or protected fields.
+tmp.write_text("private_fields on\n")
+tmp.replace(settings)
+for _ in range(6):
+    pump()
+for purpose, extra in [(8, 0), (9, 0), (6, 0), (10, 0), (0, 1 << 12),
+                       (5, 1 << 12), (0, 1 << 13), (0, 1 << 31)]:
+    ctx.set_content_type(purpose, private | extra)
+    pump()
+    assert not type_key("g")
+    assert not ctx.process_key_event(0xffc5, 0, 0)
+    expect_status(True, False, "EN")
+
+for purpose in (IBus.InputPurpose.URL, IBus.InputPurpose.FREE_FORM):
+    ctx.set_content_type(purpose, private)
+    pump()
+    if purpose == IBus.InputPurpose.URL:
+        # A navigation key must not clear preedit or replace the suggestion.
+        for key in (0xff0d, 0xff8d, 0xff52, 0xff54, 0xff09, 0xfe20, 0xff1b):
+            for c in "git":
+                assert type_key(c)
+            assert previews[-1] == "git"
+            counts = len(commits), len(previews)
+            assert not ctx.process_key_event(key, 0, 0)
+            pump()
+            assert (len(commits), len(previews)) == counts
+    for c in "ghbdtn ":
+        assert type_key(c)
+    assert commits[-1] == "привет "
+    expect_status(True, False, "RU")
+    assert ctx.process_key_event(0xffc5, 0, 0)
+    expect_status(True, False, "EN")
+
+for c in "helo ":
+    assert type_key(c)
+assert commits[-1] == "hello "
+for _ in range(3):
+    for c in "helo":
+        assert type_key(c)
+    assert ctx.process_key_event(0xff1b, 0, 0)
+    assert type_key(" ")
+    assert commits[-1] == "helo "
+assert not offers
+assert settings.read_text() == "private_fields on\n"
+# Do not carry private preedit into an ordinary field. The first public
+# learning offer below must still require three fresh corrections.
+assert type_key("g")
 ctx.set_content_type(5,0)
 pump()
 for c in "helo ":

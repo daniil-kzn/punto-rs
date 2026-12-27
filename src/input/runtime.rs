@@ -134,7 +134,7 @@ pub fn key(field: &mut Field, content: Content, key: u32, state: u32) -> Output 
             && !r.paused
             && field.focused
             && content.purpose == 0
-            && content.allowed()
+            && content.allowed(false) // Never learn from PRIVATE, even with correction enabled.
             && let Some(bus) = &r.connection
             && let Some((word, switch)) = r.learning.observe(&field.buffer, &r.detector)
         {

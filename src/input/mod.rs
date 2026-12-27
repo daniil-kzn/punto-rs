@@ -21,13 +21,18 @@ struct Content {
 }
 
 impl Content {
-    fn allowed(self) -> bool {
-        // IBus 1.5.34: PRIVATE, HIDDEN_TEXT and LATIN. Unknown purposes and
-        // future hint bits are not an affirmative indication of a public field.
-        const UNSAFE_HINTS: u32 = (1 << 11) | (1 << 12) | (1 << 13);
+    const PRIVATE: u32 = 1 << 11;
+
+    fn allowed(self, private_fields: bool) -> bool {
+        // HIDDEN_TEXT, LATIN and unknown hints always bypass the engine.
+        const UNSAFE_HINTS: u32 = (1 << 12) | (1 << 13);
         const KNOWN_HINTS: u32 = (1 << 15) - 1;
         if self.hints & (UNSAFE_HINTS | !KNOWN_HINTS) != 0 {
             return false;
+        }
+        if self.hints & Self::PRIVATE != 0 {
+            // Only FREE_FORM and URL are needed for search and the omnibox.
+            return private_fields && matches!(self.purpose, 0 | 5);
         }
         // FREE_FORM is valid without hints (e.g. Electron). Other purposes
         // including passwords, PIN, email and terminals pass through.
@@ -68,7 +73,7 @@ impl Field {
     fn key(&mut self, det: &Detector, content: Content, key: u32, state: u32) -> Output {
         const RELEASE: u32 = 1 << 30;
         const SHORTCUT: u32 = 4 | 8 | 32 | 64 | 128 | (7 << 26);
-        if !self.focused || !content.allowed() {
+        if !self.focused || !content.allowed(det.settings().private_fields) {
             self.reset();
             return Output::Pass;
         }
@@ -130,6 +135,16 @@ impl Field {
         // a space confirms a search word. A dot, slash, digit, etc. starts
         // literal passthrough for the rest of the address.
         if content.purpose == 5 {
+            // The browser owns its inline completion. Committing the raw prefix
+            // here can replace the selected suggestion before Chrome sees
+            // Enter, Up/Down, Tab/Shift+Tab or Escape.
+            if matches!(
+                key,
+                0xff0d | 0xff8d | 0xff52 | 0xff54 | 0xff09 | 0xfe20 | 0xff1b
+            ) {
+                self.reset();
+                return Output::Pass;
+            }
             if self.address_literal {
                 if key == 0x20
                     || state & SHORTCUT != 0
@@ -361,6 +376,25 @@ mod tests {
     }
 
     #[test]
+    fn address_navigation_leaves_the_completion_to_the_browser() {
+        let d = Detector::new(Preferences::default());
+        let url = Content {
+            purpose: 5,
+            hints: 0,
+        };
+        let mut f = Field::default();
+        f.focus(true);
+        for key in [0xff0d, 0xff8d, 0xff52, 0xff54, 0xff09, 0xfe20, 0xff1b] {
+            for c in b"git" {
+                assert!(matches!(f.key(&d, url, *c as u32, 0), Output::Preview(_)));
+            }
+            assert!(matches!(f.key(&d, url, key, 0), Output::Pass));
+            assert!(f.buffer.is_empty());
+            assert!(matches!(f.key(&d, url, key, 1 << 30), Output::Pass));
+        }
+    }
+
+    #[test]
     fn address_search_only_on_space_preserves_hosts() {
         let d = Detector::new(Preferences::default());
         let url = Content {
@@ -374,12 +408,10 @@ mod tests {
             ("ghbdtn.com ", "ghbdtn.com "),
             ("https://ghbdtn.ru/test ", "https://ghbdtn.ru/test "),
             ("localhost:9000 ", "localhost:9000 "),
-            ("ghbdtn\r", "ghbdtn\r"),
         ] {
             let mut out = String::new();
             for c in typed.chars() {
-                let k = if c == '\r' { 0xff0d } else { c as u32 };
-                match f.key(&d, url, k, 0) {
+                match f.key(&d, url, c as u32, 0) {
                     Output::Commit(text, handled) => {
                         out.push_str(&text);
                         if !handled {
