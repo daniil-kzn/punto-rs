@@ -46,7 +46,8 @@ impl Status {
         match self {
             Self::Ru => "RU",
             Self::En => "EN",
-            _ => "PS",
+            Self::Paused => "EN",
+            _ => "–",
         }
     }
     fn active(self) -> bool {
@@ -63,6 +64,7 @@ impl Status {
 
 enum Event {
     Show(Option<String>),
+    Select(&'static str),
     Pause,
     ClearLearning,
     Quit,
@@ -106,9 +108,6 @@ fn watch(tx: async_channel::Sender<Event>) -> Rc<RefCell<Option<gio::DBusActionG
 
 fn start(app: &adw::Application, background: bool) {
     let activated = Rc::new(Cell::new(false));
-    if background {
-        glib::spawn_future_local(login::verify(app.clone(), activated.clone()));
-    }
     let (tx, rx) = async_channel::unbounded();
     let remote = watch(tx.clone());
     let tray = tray::Indicator {
@@ -117,6 +116,31 @@ fn start(app: &adw::Application, background: bool) {
     }
     .assume_sni_available(true)
     .spawn();
+    let requested = config_path()
+        .and_then(|path| Preferences::load(&path).ok())
+        .is_some_and(|p| p.settings.single_indicator);
+    let managed = requested
+        && tray.is_ok()
+        && login::single(true).unwrap_or_else(|e| {
+            eprintln!("Punto RS: {e}");
+            false
+        });
+    if managed {
+        app.connect_shutdown(|_| {
+            if let Err(e) = login::single(false) {
+                eprintln!("Punto RS: {e}");
+            }
+        });
+        let quit = gio::SimpleAction::new("quit", None);
+        let sender = tx.clone();
+        quit.connect_activate(move |_, _| {
+            let _ = sender.try_send(Event::Quit);
+        });
+        app.add_action(&quit);
+    }
+    if background || managed {
+        glib::spawn_future_local(login::verify(app.clone(), activated.clone(), managed));
+    }
     let ui = window::Window::new(app, tx, tray.is_ok());
     let app = app.clone();
     glib::spawn_future_local(async move {
@@ -136,6 +160,11 @@ fn start(app: &adw::Application, background: bool) {
                 Event::ClearLearning => {
                     if let Some(group) = remote.borrow().as_ref() {
                         group.activate_action("clear-learning", None);
+                    }
+                }
+                Event::Select(action) => {
+                    if let Some(group) = remote.borrow().as_ref() {
+                        group.activate_action(action, None);
                     }
                 }
                 Event::Pause => {

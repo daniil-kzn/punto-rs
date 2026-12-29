@@ -316,11 +316,19 @@ fn shortcuts(page: &adw::PreferencesPage, overlay: &adw::ToastOverlay, prefs: &P
         choice(&g, overlay, title, OPTIONS[i], keys, &labels, initial);
     }
     let note = group(page, "Системная комбинация");
-    info(
-        &note,
-        &source_shortcut(),
-        "Меняет источник ввода в GNOME. Настраивается в параметрах клавиатуры системы.",
-    );
+    if prefs.settings.single_indicator {
+        info(
+            &note,
+            "Alt+Z",
+            "Переключает EN и RU внутри Punto RS. Для системных раскладок выберите «Выйти из Punto RS» в меню значка.",
+        );
+    } else {
+        info(
+            &note,
+            &source_shortcut(),
+            "Меняет источник ввода в GNOME. Настраивается в параметрах клавиатуры системы.",
+        );
+    }
 }
 
 fn fill_rules(

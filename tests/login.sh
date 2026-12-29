@@ -65,3 +65,43 @@ for engine in xkb:us::eng xkb:ru::rus; do
         echo "$engine: startup, engine status and manual switching passed"
     '
 done
+
+# Exercise the same shortcut and exit actions as the single-indicator menu.
+export IBUS_ADDRESS="unix:path=$HOME/ibus-single"
+export schema base
+export only="[('ibus', 'punto-rs')]"
+export wm=org.gnome.desktop.wm.keybindings
+export media=org.gnome.settings-daemon.plugins.media-keys
+export custom=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/punto-rs/
+export binding="$media.custom-keybinding:$custom"
+printf '\nsingle_indicator on\n' >> "$PUNTO_CONFIG"
+gsettings set "$wm" switch-input-source "['<Alt>z']"
+gsettings set "$media" custom-keybindings "['/other/']"
+timeout 35 dbus-run-session -- xvfb-run -a bash -eu -c '
+    ibus-daemon --single --address="$IBUS_ADDRESS" --cache=none --panel=disable --config=disable --emoji-extension=disable &
+    bus=$!
+    trap "kill $bus 2>/dev/null || true" EXIT
+    for run in 1 2; do
+        dist/punto-settings --background &
+        gui=$!
+        for _ in {1..80}; do
+            if [[ $(ibus engine 2>/dev/null || true) == punto-rs && $(gsettings get "$schema" sources) == "$only" ]]; then break; fi
+            sleep .15
+        done
+        [[ $(gsettings get "$schema" sources) == "$only" ]]
+        [[ $(ibus engine) == punto-rs ]]
+        [[ $(gsettings get "$wm" switch-input-source) == "@as []" ]]
+        [[ $(gsettings get "$media" custom-keybindings) == *"$custom"* ]]
+        [[ $(gsettings get "$binding" binding) == *"<Alt>z"* ]]
+        /usr/bin/python3 -c "from gi.repository import Gio; import shlex,subprocess,os; subprocess.run(shlex.split(Gio.Settings.new_with_path(os.environ[\"media\"]+\".custom-keybinding\",os.environ[\"custom\"]).get_string(\"command\")), check=True)"
+        gdbus call --session --dest io.github.puntors.Engine --object-path /io/github/puntors/Engine --method org.gtk.Actions.Describe status | grep -q RU
+        gdbus call --session --dest io.github.puntors.Engine --object-path /io/github/puntors/Engine --method org.gtk.Actions.Activate english "[]" "{}"
+        gapplication action io.github.puntors.Settings quit
+        wait "$gui"
+        [[ $(gsettings get "$schema" sources) == "$base" ]]
+        [[ $(gsettings get "$wm" switch-input-source) == *"<Alt>z"* ]]
+        [[ $(gsettings get "$media" custom-keybindings) != *"$custom"* ]]
+        [[ $(gsettings get "$media" custom-keybindings) == *"/other/"* ]]
+    done
+    echo "Single indicator, Alt+Z, quit and restart passed"
+'

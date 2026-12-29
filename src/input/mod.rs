@@ -1,3 +1,4 @@
+mod direct;
 mod ffi;
 mod runtime;
 use punto_rs::{Buffer, Detector};
@@ -8,10 +9,12 @@ pub use ffi::run;
 #[derive(Default)]
 struct Field {
     buffer: Buffer,
+    direct: direct::Direct,
     focused: bool,
     bypass: bool,
     chord_pending: bool,
     address_literal: bool,
+    literal_len: usize,
     search: bool,
 }
 
@@ -60,9 +63,11 @@ enum Output {
 
 impl Field {
     fn reset(&mut self) {
+        self.direct.reset();
         self.chord_pending = false;
         self.address_literal = false;
         self.search = false;
+        self.literal_len = 0;
         self.buffer.clear();
     }
     fn focus(&mut self, focused: bool) {
@@ -130,6 +135,27 @@ impl Field {
             };
         }
         if state & RELEASE != 0 || matches!(key, 0xffe1..=0xffee | 0xfe03) {
+            return Output::Pass;
+        }
+        // A leading slash or backslash starts a command or path. Let the client
+        // see it immediately and track only the length for Backspace.
+        if self.bypass || state & SHORTCUT != 0 {
+            self.literal_len = 0;
+        } else if self.literal_len > 0 {
+            if key == 0xff08 {
+                self.literal_len -= 1;
+                return Output::Pass;
+            }
+            if ffi::character(key).is_some_and(|c| !c.is_whitespace()) {
+                self.literal_len = self.literal_len.saturating_add(1);
+                return Output::Pass;
+            }
+            self.literal_len = 0;
+        } else if self.buffer.is_empty()
+            && !self.address_literal
+            && matches!(ffi::character(key), Some('/' | '\\'))
+        {
+            self.literal_len = 1;
             return Output::Pass;
         }
         let matches_key = |binding: &str| {
@@ -227,6 +253,15 @@ impl Field {
                 let Some(ch) = ffi::character(key) else {
                     return self.finish(det, false);
                 };
+                // Pass the rest of a long path or URL through after the buffer limit.
+                if self.buffer.len_chars() >= 64
+                    && ch.is_ascii_graphic()
+                    && let Some(raw) = self.buffer.literal_keys()
+                {
+                    self.literal_len = raw.len() + 1;
+                    self.buffer.clear();
+                    return Output::Commit(raw, false);
+                }
                 if self.buffer.len_chars() >= 64
                     || !(ch.is_ascii_graphic() || matches!(ch,'а'..='я'|'А'..='Я'|'ё'|'Ё'))
                 {
@@ -261,6 +296,169 @@ mod tests {
         hints: 1,
     };
     #[test]
+    fn slash_commands_pass_through_without_changing_layout() {
+        let d = Detector::new(Preferences::default());
+        for purpose in [Content::TEXT, Content::URL] {
+            let ct = Content { purpose, hints: 0 };
+            let mut f = Field::default();
+            f.focus(true);
+            for _ in 0..2 {
+                f.key(&d, ct, 0xffc5, 0);
+                let layout = f.buffer.layout();
+                for token in ["/plan ", "/help ", "/tmp/foo.txt ", "/ghbdtn "] {
+                    for key in token.bytes() {
+                        assert!(
+                            matches!(f.key(&d, ct, key.into(), 0), Output::Pass),
+                            "{token} {layout:?}"
+                        );
+                        assert!(matches!(f.key(&d, ct, key.into(), 1 << 30), Output::Pass));
+                        assert!(f.buffer.is_empty());
+                    }
+                    assert_eq!(f.buffer.layout(), layout);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slash_mode_ends_on_delete_navigation_or_focus_loss() {
+        let d = Detector::new(Preferences::default());
+        let mut f = Field::default();
+        f.focus(true);
+        for end in [0xff08, 0xff0d, 0xff09, 0xff1b, 0xff51, 0] {
+            assert!(matches!(f.key(&d, PUBLIC, 47, 0), Output::Pass));
+            if end == 0 {
+                f.focus(false);
+                f.focus(true);
+            } else {
+                assert!(matches!(f.key(&d, PUBLIC, end, 0), Output::Pass));
+            }
+            assert!(matches!(f.key(&d, PUBLIC, 97, 0), Output::Preview(_)));
+            f.reset();
+        }
+    }
+
+    #[test]
+    fn technical_tokens_preserve_physical_keys_in_both_layouts() {
+        let d = Detector::new(Preferences::default());
+        for purpose in [Content::TEXT, Content::URL] {
+            for ru in [true, false] {
+                for token in [
+                    "/plan",
+                    r"\server\share",
+                    "./scripts/run.sh",
+                    "../dir/file",
+                    "~/Downloads/file",
+                    ".gitignore",
+                    "--help",
+                    "-v",
+                    "@user",
+                    "!help",
+                    "?query",
+                    "^start",
+                    "&ref",
+                    "%name",
+                    "*args",
+                    "~user",
+                    "https://example.org/a/very/long/path/that/continues/past/the/buffer/limit?foo=bar",
+                    "#issue",
+                    "$HOME",
+                    "${USER}",
+                    "$1",
+                    "https://example.org/a?x=1&y=2",
+                    "github.com",
+                    "user@example.org",
+                    "localhost:8080",
+                    "src/main.rs",
+                    "C:\\work\\file",
+                    "user_name",
+                    "a=b",
+                    "a&&b",
+                    "foo::bar",
+                    "a|b",
+                    "x=>y",
+                    "x!=y",
+                    "foo()",
+                    "foo(bar)",
+                    "arr[0]",
+                    "`code`",
+                    "a<b",
+                    "{key:value}",
+                    "[abc]",
+                    ":help",
+                ] {
+                    let mut f = Field::default();
+                    f.focus(true);
+                    let ct = Content { purpose, hints: 0 };
+                    if ru {
+                        f.key(&d, ct, 0xffc5, 0);
+                    }
+                    let layout = f.buffer.layout();
+                    let mut out = String::new();
+                    for c in token.chars().chain([' ']) {
+                        match f.key(&d, ct, c as u32, 0) {
+                            Output::Pass => out.push(c),
+                            Output::Commit(text, handled) => {
+                                out.push_str(&text);
+                                if !handled {
+                                    out.push(c);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(
+                        out,
+                        format!("{token} "),
+                        "layout {layout:?}, purpose {purpose}"
+                    );
+                    assert_eq!(f.buffer.layout(), layout, "{token}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn russian_keys_still_produce_letters_and_punctuation() {
+        let d = Detector::new(Preferences::default());
+        for (physical, expected) in [
+            ("ghbdtn/", "привет."),
+            ("ghbdtn?", "привет,"),
+            ("rfr&", "как?"),
+            ("ghbdtn^", "привет:"),
+            ("ghbdtn$", "привет;"),
+            ("@ghbdtn@", r#""привет""#),
+            ("#123", "№123"),
+            ("k.lb", "люди"),
+            ("k.lb/", "люди."),
+            ("k.lb?", "люди,"),
+            ("@ghbdtn@/", "\"привет\"."),
+            ("@rfr&@", "\"как?\""),
+            ("|", "/"),
+            ("ghbdtn///", "привет..."),
+            ("~krf", "Ёлка"),
+            (".hbq", "юрий"),
+            ("vj;yj", "можно"),
+            ("[jxe", "хочу"),
+            (",elen", "будут"),
+            (":bpym", "Жизнь"),
+            ("{jhjij", "Хорошо"),
+            (r#""njn"#, "Этот"),
+        ] {
+            let mut f = Field::default();
+            f.focus(true);
+            f.key(&d, PUBLIC, 0xffc5, 0);
+            for c in physical.chars() {
+                f.key(&d, PUBLIC, c as u32, 0);
+            }
+            let Output::Commit(s, true) = f.key(&d, PUBLIC, 32, 0) else {
+                panic!("{physical}")
+            };
+            assert_eq!(s.as_str(), format!("{expected} "), "{physical}");
+        }
+    }
+
+    #[test]
     fn unknown_private_pin_and_password_pass_without_buffering() {
         let detector = Detector::new(Preferences::default());
         let mut f = Field::default();
@@ -278,7 +476,7 @@ mod tests {
             (0, 1 << 13),
         ] {
             let ct = Content { purpose, hints };
-            for k in [b'a' as u32, 0xffc5, 0xffc6, 0x20] {
+            for k in (33..=126).chain([0xffc5, 0xffc6, 0x20]) {
                 assert!(matches!(f.key(&detector, ct, k, 0), Output::Pass));
                 assert!(f.buffer.is_empty() && !f.bypass);
             }

@@ -53,6 +53,22 @@ pub fn start(detector: Detector) -> Result<(), String> {
     status.set_enabled(false);
     let actions = gio::SimpleActionGroup::new();
     actions.add_action(&status);
+    for (name, requested) in [
+        ("english", Some(Layout::En)),
+        ("russian", Some(Layout::Ru)),
+        ("toggle-layout", None),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        action.connect_activate(move |_, _| {
+            update(|r| {
+                if r.active {
+                    r.layout = requested.unwrap_or_else(|| r.layout.opposite());
+                    r.paused = false;
+                }
+            })
+        });
+        actions.add_action(&action);
+    }
     let pause = gio::SimpleAction::new("pause", None);
     pause.connect_activate(|_, _| update(|r| r.paused = !r.paused));
     actions.add_action(&pause);
@@ -123,12 +139,9 @@ pub fn start(detector: Detector) -> Result<(), String> {
     })
 }
 
-pub fn active(layout: Option<Layout>) {
+pub fn active(active: bool) {
     update(|r| {
-        r.active = layout.is_some();
-        if let Some(layout) = layout {
-            r.layout = layout;
-        }
+        r.active = active;
     })
 }
 
@@ -184,8 +197,18 @@ pub fn key(field: &mut Field, content: Content, key: u32, state: u32) -> Output 
                 r.learning.undelivered(token);
             }
         }
+        // The tray selects the layout of the next word. Never rewrite a
+        // pending composition or inspect the contents of protected fields.
+        let pending = r.layout != field.buffer.layout() && !field.buffer.is_empty();
+        if !pending && field.buffer.layout() != r.layout {
+            field.buffer.toggle(&r.detector);
+        }
         let output = field.key(&r.detector, content, key, state);
-        let layout = field.buffer.layout();
+        let layout = if pending {
+            r.layout
+        } else {
+            field.buffer.layout()
+        };
         if field.bypass != r.paused || layout != r.layout {
             r.paused = field.bypass;
             r.layout = layout;

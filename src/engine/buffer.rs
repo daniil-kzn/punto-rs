@@ -8,6 +8,8 @@ pub struct Buffer {
     word: Zeroizing<String>,
     override_switch: Option<bool>,
     manual_length: usize,
+    first_native: Option<usize>,
+    has_symbol: bool,
     literal_line: bool,
     literal_token: bool,
 }
@@ -28,6 +30,7 @@ impl Buffer {
         if self.literal_line
             || self.literal_token
             || self.manual_length != self.word.len()
+            || self.literal_keys().is_some()
             || !(3..=24).contains(&self.len_chars())
             || self.word.chars().skip(1).any(char::is_uppercase)
         {
@@ -64,6 +67,10 @@ impl Buffer {
         if self.word.capacity() == 0 {
             self.word.reserve_exact(64 * 4 + 2);
         }
+        self.has_symbol |= key.is_ascii_punctuation();
+        if !key.is_ascii() {
+            self.first_native.get_or_insert(self.word.len());
+        }
         self.word.push(c);
     }
 
@@ -72,8 +79,12 @@ impl Buffer {
         if let Some((pos, _)) = self.word.char_indices().next_back() {
             self.word[pos..].zeroize();
             self.word.truncate(pos);
+            if self.first_native == Some(pos) {
+                self.first_native = None;
+            }
         }
         if self.is_empty() {
+            self.has_symbol = false;
             self.override_switch = None;
         }
     }
@@ -99,10 +110,9 @@ impl Buffer {
             .unwrap_or(!self.literal_line && !self.literal_token && d.switch);
         d
     }
-    // Before the first non-letter in an address field, the buffer only
-    // contains physical A-Z keys. Undo the internal layout for literal hosts.
+    // Recover the physical keys without retaining a second copy of the input.
     pub fn address_prefix(&self) -> Zeroizing<String> {
-        let mut raw = Zeroizing::new(String::with_capacity(self.word.len() + 1));
+        let mut raw = Zeroizing::new(String::with_capacity(self.word.len() + 2));
         if self.layout == Layout::Ru {
             raw.extend(self.word.chars().map(|ch| Layout::Ru.map(ch)));
         } else {
@@ -111,7 +121,49 @@ impl Buffer {
         raw
     }
 
+    // Decide from the whole token: a dot may be ю and a bracket may be х.
+    // Re-evaluate after edits so Backspace can undo a technical prefix.
+    pub fn literal_keys(&self) -> Option<Zeroizing<String>> {
+        if !self.has_symbol || self.first_native.is_some() {
+            return None;
+        }
+        let raw = self.address_prefix();
+        let s = raw.as_str();
+        let stem = s.trim_end_matches(['/', '?', '&', '^', '$', '!']);
+        if s.len() < 2 || stem.starts_with('@') && stem.ends_with('@') && stem.len() > 1 {
+            return None;
+        }
+        let paired = |a, b| s.starts_with(a) && s.ends_with(b);
+        let technical = ["./", "../", "~/", "--"]
+            .iter()
+            .any(|prefix| s.starts_with(prefix))
+            || s.contains(['\\', '_', '=', '+', '|'])
+            || s.contains("::")
+            || s.contains("&&")
+            || s.trim_end_matches('/').contains('/')
+            || s.starts_with(['-', '#', '?', '!', '^', '&', '%', '*'])
+                && s.as_bytes()[1].is_ascii_alphabetic()
+            || s.starts_with('$')
+            || s.contains('@') && !s.ends_with('@')
+            || paired('{', '}')
+            || paired('`', '`')
+            || s.ends_with(')') && !s.starts_with('(') && s.contains('(')
+            || s.ends_with(']') && s.contains('[')
+            || s.split_once(':').is_some_and(|(_, port)| {
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+            });
+        let ambiguous = s.starts_with(['.', ':', '~'])
+            || s.trim_end_matches('.').contains('.')
+            || s.get(1..).is_some_and(|tail| tail.contains(['<', '>']));
+        (technical || ambiguous && !super::known_key_word(stem)).then_some(raw)
+    }
+
     pub fn preview(&self, detector: &Detector) -> Zeroizing<String> {
+        if self.override_switch.is_none()
+            && let Some(raw) = self.literal_keys()
+        {
+            return raw;
+        }
         let d = self.decision(detector, false);
         if d.switch {
             Zeroizing::new(d.convert(&self.word, self.layout))
@@ -127,6 +179,17 @@ impl Buffer {
     }
 
     pub fn complete(&mut self, detector: &Detector, check_spelling: bool) -> Zeroizing<String> {
+        let literal = self
+            .override_switch
+            .is_none()
+            .then(|| self.literal_keys())
+            .flatten();
+        self.has_symbol = false;
+        self.first_native = None;
+        if let Some(raw) = literal {
+            self.word.zeroize();
+            return raw;
+        }
         if check_spelling
             && self.override_switch.is_none()
             && !self.literal_line
@@ -159,6 +222,8 @@ impl Buffer {
         }
     }
     pub fn clear(&mut self) {
+        self.has_symbol = false;
+        self.first_native = None;
         self.word.zeroize();
         self.literal_line = false;
         self.literal_token = false;
@@ -198,6 +263,22 @@ mod tests {
                     .iter()
                     .all(|x| *x == 0)
             );
+        }
+    }
+
+    #[test]
+    fn physical_keys_do_not_replace_native_text_or_parentheses() {
+        let d = Detector::new(Preferences::default());
+        let mut b = Buffer::default();
+        for (keys, expected) in [
+            ("(ghbdtn)", "(привет)"),
+            ("тест_файл", "тест_файл"),
+            ("@user", "@user"),
+        ] {
+            for c in keys.chars() {
+                b.push(c);
+            }
+            assert_eq!(b.finish(&d).as_str(), expected);
         }
     }
 

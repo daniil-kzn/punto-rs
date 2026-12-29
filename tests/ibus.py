@@ -15,6 +15,7 @@ assert bus.is_connected()
 ctx = bus.create_input_context("punto-rs-test")
 commits = []
 previews = []
+styles = []
 # Hold the GI wrappers until IBus finishes dispatching each floating IBusText.
 messages = []
 
@@ -27,6 +28,11 @@ def committed(_, text):
 def previewed(_, text, pos, visible):
     messages.append(text)
     previews.append(text.get_text() if visible else "")
+    if visible and text.get_text():
+        attrs = text.get_attributes()
+        attr = attrs.get(0) if attrs else None
+        styles.append((attr.get_attr_type(), attr.get_value(), attr.get_start_index(),
+                       attr.get_end_index(), len(text.get_text())) if attr else None)
 
 
 ctx.connect("commit-text", committed)
@@ -67,6 +73,56 @@ def expect_status(active, paused, language):
             return
     raise AssertionError((active, paused, language, state))
 
+expect_status(True, False, "EN")
+indicator.activate_action("russian", None)
+expect_status(True, False, "RU")
+# Slash commands must reach the client immediately, even in RU.
+ctx.set_content_type(0, 0)
+pump()
+for token in ["/plan ", "/help ", "/tmp/test.txt "]:
+    for ch in token:
+        assert not type_key(ch), token
+assert not commits and not any(previews)
+expect_status(True, False, "RU")
+for ch in "/p":
+    assert not type_key(ch)
+for _ in range(2):
+    assert not ctx.process_key_event(0xff08, 0, 0)
+for ch in "ghbdtn/ ":
+    assert type_key(ch)
+assert commits == ["привет. "], commits
+for token in ["@login", "#issue", "$HOME", "~/docs", "../src", "https://git.test", "a@b.org", "foo::bar"]:
+    for ch in token:
+        assert type_key(ch)
+    assert previews[-1] == token, (token, previews[-1])
+    assert type_key(" ")
+    assert commits[-1] == token + " "
+    expect_status(True, False, "RU")
+# Deleting the technical prefix restores regular Russian input.
+for ch in "@a":
+    assert type_key(ch)
+for _ in range(2):
+    assert ctx.process_key_event(0xff08, 0, 0)
+for ch in "k.lb/ ":
+    assert type_key(ch)
+assert commits[-1] == "люди. "
+commits.clear()
+previews.clear()
+ctx.set_content_type(8, 0)
+pump()
+for ch in "/plan @login #issue $HOME ":
+    assert not type_key(ch)
+assert not commits and not any(previews)
+ctx.set_content_type(0, 0)
+pump()
+assert type_key("a") and previews[-1] == "ф"
+ctx.reset()
+pump()
+indicator.activate_action("english", None)
+expect_status(True, False, "EN")
+indicator.activate_action("toggle-layout", None)
+expect_status(True, False, "RU")
+indicator.activate_action("toggle-layout", None)
 expect_status(True, False, "EN")
 ctx.set_content_type(0, 0)
 pump()
@@ -338,6 +394,79 @@ expect_status(True, False, "EN")
 for key in "ghbdtn ":
     assert type_key(key)
 assert commits[-1] == "ghbdtn ", commits
+
+# A client that confirms surrounding text can render ordinary committed
+# characters. Test replacement in Unicode character offsets, not bytes.
+tmp.write_text("mode enhanced\n")
+tmp.replace(settings)
+for _ in range(6):
+    pump()
+ctx.reset()
+ctx.set_content_type(0, 0)
+ctx.set_capabilities(int(IBus.Capabilite.PREEDIT_TEXT | IBus.Capabilite.FOCUS |
+                         IBus.Capabilite.SURROUNDING_TEXT))
+pump()
+edits = []
+ctx.connect("delete-surrounding-text", lambda _, offset, count: edits.append((offset, count)))
+
+def surrounding(value, selection=0):
+    text = IBus.Text.new_from_string(value)
+    messages.append(text)
+    ctx.set_surrounding_text(text, len(value), len(value)-selection)
+    pump()
+
+def direct_key(key, value):
+    before = len(commits)
+    deleted = len(edits)
+    assert ctx.process_key_event(key, 0, 0)
+    pump()
+    assert len(previews) == initial, (key, previews[initial:])
+    for offset, count in edits[deleted:]:
+        assert offset == -count and count <= len(value)
+        value = value[:-count]
+    value += "".join(commits[before:])
+    surrounding(value)
+    return value
+
+value = "тест 🙂 "
+surrounding(value)
+initial = len(previews)
+for ch in "ghbdtn":
+    value = direct_key(ord(ch), value)
+assert value == "тест 🙂 привет", value
+value = direct_key(0xff08, value)
+value = direct_key(ord("n"), value)
+value = direct_key(32, value)
+assert value == "тест 🙂 привет ", value
+expect_status(True, False, "RU")
+for ch in "vbh ":
+    value = direct_key(ord(ch), value)
+assert value == "тест 🙂 привет мир ", value
+# Selection and an unrelated replacement must not delete existing text.
+value = direct_key(ord("g"), value)
+surrounding(value, 1)
+counts = len(commits), len(edits)
+assert not type_key(" ")
+assert counts == (len(commits), len(edits))
+ctx.reset()
+pump()
+surrounding("test ")
+initial = len(previews)
+direct_key(ord("g"), "test ")
+surrounding("test X")
+counts = len(commits), len(edits)
+assert not type_key(" ")
+assert counts == (len(commits), len(edits))
+ctx.set_content_type(8, 0)
+pump()
+surrounding("private ")
+assert not type_key("a")
+assert counts == (len(commits), len(edits))
+print("Verified direct input and safe fallback passed")
+
 ctx.focus_out()
 pump()
+assert styles
+for style in styles:
+    assert style and style[:4] == (IBus.AttrType.UNDERLINE, IBus.AttrUnderline.NONE, 0, style[4]), style
 print("IBus: private fields, focus, preedit and RU/EN passed")
